@@ -4,6 +4,21 @@ Public, standalone mirror of **unmodified** upstream open-source proxy binaries,
 
 This repository exists to eliminate fragile third-party runtime dependencies (`gh-proxy.com`, `fastly.jsdelivr.net`, unpinned GitHub API calls, and upstream takedown/DMCA single points of failure). It contains **100% public open-source assets and CI automation only** — zero secrets, zero user credentials, zero server IPs/domains, and zero modified `v2ray-agent` scripts.
 
+## One-Line VPS Bootstrapper (`install.sh`)
+
+To onboard any VPS already running `mack-a/v2ray-agent` (`sing-box`) directly from the VPS:
+
+```bash
+# Zero-interaction with a reusable read-only Fine-Grained PAT scoped to gpu4ai/proxy-ops:
+curl -fsSL https://raw.githubusercontent.com/gpu4ai/proxy-assets/main/install.sh \
+  | sudo PROXY_OPS_TOKEN="<YOUR_READONLY_PAT>" bash
+
+# Or interactive guided mode (prompts once for PAT or auto-generates a per-VPS Deploy Key):
+curl -fsSL https://raw.githubusercontent.com/gpu4ai/proxy-assets/main/install.sh | sudo bash
+```
+
+`install.sh` contains zero secrets and delegates all private customization and self-healing automation to `gpu4ai/proxy-ops`.
+
 ## Repository Layout
 
 | Branch / Tag / Release | Purpose | Update Cadence |
