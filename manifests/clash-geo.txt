@@ -1,0 +1,7 @@
+# Exact 3 ClashMeta GeoIP/GeoSite files matching upstream mack-a/v2ray-agent clashMetaConfig()
+# Direct from MetaCubeX/meta-rules-dat@release (eliminating fastly.jsdelivr.net)
+# Format: <filename_in_bundle> <direct_upstream_url>
+# Packed flat into clash-geo.tar.gz -> served at /assets/clash/geo/<filename>
+geoip.dat https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.dat
+geosite.dat https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geosite.dat
+geoip.metadb https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb

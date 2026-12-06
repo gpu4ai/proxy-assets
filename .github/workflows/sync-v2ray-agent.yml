@@ -1,0 +1,190 @@
+name: Sync v2ray-agent Mirror (Fail-Closed)
+
+on:
+  schedule:
+    # Daily at 03:17 UTC
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force_snapshot_tag:
+        description: 'Create snapshot tag v2ray-agent-YYYYMMDD even if upstream HEAD is unchanged'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-v2ray-agent
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_URL: https://github.com/mack-a/v2ray-agent.git
+      UPSTREAM_BRANCH: master
+      MIRROR_BRANCH: mirror/v2ray-agent
+      MIN_INSTALL_LINES: '5000'
+      MIN_LINE_RATIO_PCT: '70'
+      MAX_DELETE_RATIO_PCT: '30'
+    steps:
+      - name: Configure git identity
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Run 6-gate fail-closed v2ray-agent mirror sync
+        id: mirror
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_SNAPSHOT_TAG: ${{ inputs.force_snapshot_tag || 'false' }}
+        run: |
+          set -euo pipefail
+
+          FAIL_REASON_FILE="/tmp/v2ray_agent_fail_reason.txt"
+          fail_gate() {
+            echo "$1" | tee "$FAIL_REASON_FILE" >&2
+            exit 1
+          }
+
+          WORKDIR="/tmp/v2ray-agent-sync"
+          TREE_DIR="/tmp/v2ray-agent-upstream-tree"
+          rm -rf "$WORKDIR" "$TREE_DIR"
+          mkdir -p "$WORKDIR" "$TREE_DIR"
+          cd "$WORKDIR"
+
+          git init -q
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git remote add upstream "${UPSTREAM_URL}"
+
+          # Load existing mirror/v2ray-agent orphan branch (must already exist)
+          if ! git fetch --no-tags origin "refs/heads/${MIRROR_BRANCH}:refs/remotes/origin/${MIRROR_BRANCH}"; then
+            fail_gate "Pre-check failed: origin branch ${MIRROR_BRANCH} does not exist or could not be fetched."
+          fi
+          PREV_SHA="$(git rev-parse "refs/remotes/origin/${MIRROR_BRANCH}")"
+          PREV_LINES="$(git show "${PREV_SHA}:install.sh" | wc -l | tr -d ' ')"
+          PREV_FILES="$(git ls-tree -r --name-only "${PREV_SHA}" | wc -l | tr -d ' ')"
+          echo "Current mirror HEAD: ${PREV_SHA} (install.sh=${PREV_LINES} lines, files=${PREV_FILES})"
+
+          # Gate 1: Upstream git fetch must exit 0 (blocks 404 / 451 DMCA / repo removal)
+          if ! git fetch --no-tags upstream "refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"; then
+            fail_gate "Gate 1 FAILED: upstream git fetch from ${UPSTREAM_URL} (${UPSTREAM_BRANCH}) failed (possible 404/451 DMCA or outage). mirror/v2ray-agent left frozen at ${PREV_SHA}."
+          fi
+          UPSTREAM_SHA="$(git rev-parse "refs/remotes/upstream/${UPSTREAM_BRANCH}")"
+          echo "Upstream HEAD:       ${UPSTREAM_SHA}"
+
+          TODAY="$(date -u +%Y%m%d)"
+          SNAP_TAG="v2ray-agent-${TODAY}"
+
+          if [[ "${UPSTREAM_SHA}" == "${PREV_SHA}" ]]; then
+            echo "Upstream HEAD matches mirror HEAD (${UPSTREAM_SHA})."
+            if [[ "${FORCE_SNAPSHOT_TAG}" == "true" ]]; then
+              git fetch origin "refs/tags/${SNAP_TAG}:refs/tags/${SNAP_TAG}" 2>/dev/null || true
+              if ! git rev-parse -q --verify "refs/tags/${SNAP_TAG}" >/dev/null; then
+                git tag -a "${SNAP_TAG}" "${UPSTREAM_SHA}" -m "Snapshot of mack-a/v2ray-agent at ${UPSTREAM_SHA} (${TODAY})"
+                git push origin "refs/tags/${SNAP_TAG}"
+                echo "Created snapshot tag ${SNAP_TAG} -> ${UPSTREAM_SHA}"
+              else
+                echo "Snapshot tag ${SNAP_TAG} already exists; skipping."
+              fi
+            fi
+            exit 0
+          fi
+
+          # Gate 2: install.sh exists, passes bash -n, and meets line-count floors (>=70% prev & >=5000)
+          git archive "${UPSTREAM_SHA}" | tar -x -C "${TREE_DIR}"
+          if [[ ! -s "${TREE_DIR}/install.sh" ]]; then
+            fail_gate "Gate 2 FAILED: install.sh missing or empty at upstream commit ${UPSTREAM_SHA}."
+          fi
+          if ! bash -n "${TREE_DIR}/install.sh"; then
+            fail_gate "Gate 2 FAILED: bash -n syntax check failed on upstream install.sh at ${UPSTREAM_SHA}."
+          fi
+          NEW_LINES="$(wc -l < "${TREE_DIR}/install.sh" | tr -d ' ')"
+          if (( NEW_LINES < MIN_INSTALL_LINES )); then
+            fail_gate "Gate 2 FAILED: install.sh line count (${NEW_LINES}) < minimum floor (${MIN_INSTALL_LINES})."
+          fi
+          if (( NEW_LINES * 100 < PREV_LINES * MIN_LINE_RATIO_PCT )); then
+            fail_gate "Gate 2 FAILED: install.sh line count dropped from ${PREV_LINES} to ${NEW_LINES} (< ${MIN_LINE_RATIO_PCT}% of previous)."
+          fi
+          echo "Gate 2 PASSED: install.sh valid bash (${NEW_LINES} lines vs prev ${PREV_LINES})."
+
+          # Gate 3: Strict fast-forward only (blocks upstream force-push / history rewrite)
+          if ! git merge-base --is-ancestor "${PREV_SHA}" "${UPSTREAM_SHA}"; then
+            fail_gate "Gate 3 FAILED: upstream ${UPSTREAM_SHA} is NOT a fast-forward descendant of mirror ${PREV_SHA} (possible force-push or repo hijack)."
+          fi
+          echo "Gate 3 PASSED: strict fast-forward verified (${PREV_SHA}..${UPSTREAM_SHA})."
+
+          # Gate 4: Deletion ratio <= 30% and key upstream files/directories intact
+          DELETED_FILES="$(git diff --name-status --diff-filter=D "${PREV_SHA}" "${UPSTREAM_SHA}" | wc -l | tr -d ' ')"
+          if (( PREV_FILES > 0 && DELETED_FILES * 100 > PREV_FILES * MAX_DELETE_RATIO_PCT )); then
+            fail_gate "Gate 4 FAILED: excessive file deletions (${DELETED_FILES}/${PREV_FILES} > ${MAX_DELETE_RATIO_PCT}%)."
+          fi
+          for required_path in "install.sh" "documents/sing-box.json" "LICENSE" "fodder"; do
+            if [[ ! -e "${TREE_DIR}/${required_path}" ]]; then
+              fail_gate "Gate 4 FAILED: required upstream path missing: ${required_path} at ${UPSTREAM_SHA}."
+            fi
+          done
+          echo "Gate 4 PASSED: deletions ${DELETED_FILES}/${PREV_FILES} (<= ${MAX_DELETE_RATIO_PCT}%) and all key paths intact."
+
+          # Gate 5: Advance mirror/v2ray-agent (NO --force) + push immutable snapshot tag v2ray-agent-YYYYMMDD
+          git push origin "${UPSTREAM_SHA}:refs/heads/${MIRROR_BRANCH}"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${SNAP_TAG}" >/dev/null 2>&1; then
+            EXISTING_TAG_SHA="$(git ls-remote --tags origin "refs/tags/${SNAP_TAG}^{}" | awk '{print $1}')"
+            if [[ -z "${EXISTING_TAG_SHA}" ]]; then
+              EXISTING_TAG_SHA="$(git ls-remote --tags origin "refs/tags/${SNAP_TAG}" | awk '{print $1}')"
+            fi
+            if [[ "${EXISTING_TAG_SHA}" != "${UPSTREAM_SHA}" ]]; then
+              SNAP_TAG="v2ray-agent-${TODAY}-$(date -u +%H%M%S)"
+            fi
+          fi
+          if ! git ls-remote --exit-code --tags origin "refs/tags/${SNAP_TAG}" >/dev/null 2>&1; then
+            git tag -a "${SNAP_TAG}" "${UPSTREAM_SHA}" -m "Snapshot of mack-a/v2ray-agent at ${UPSTREAM_SHA} (${TODAY})"
+            git push origin "refs/tags/${SNAP_TAG}"
+          fi
+          echo "Gate 5 PASSED: mirror/v2ray-agent -> ${UPSTREAM_SHA}, snapshot tag -> ${SNAP_TAG}."
+
+      - name: Gate 6 - Open or update pinned [ALERT] Issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TITLE="[ALERT] v2ray-agent mirror sync failed"
+          REASON="Unknown failure (inspect workflow logs)."
+          if [[ -f /tmp/v2ray_agent_fail_reason.txt ]]; then
+            REASON="$(cat /tmp/v2ray_agent_fail_reason.txt)"
+          fi
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          NOW_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          cat <<EOF > /tmp/alert-body.md
+          ### Fail-Closed Mirror Gate Triggered
+
+          - **Timestamp (UTC):** ${NOW_UTC}
+          - **Mirror Branch Status:** \`mirror/v2ray-agent\` was **NOT modified** (frozen at last-known-good commit).
+          - **Workflow Run:** ${RUN_URL}
+          - **Failure Details:**
+            > ${REASON}
+
+          #### Next Steps
+          1. Inspect \`https://github.com/mack-a/v2ray-agent\` to determine whether upstream was removed, force-pushed, or transiently unavailable.
+          2. If upstream is permanently gone or compromised, keep \`mirror/v2ray-agent\` frozen and flip \`UPSTREAM_MODE=mirror\` in \`gpu4ai/proxy-ops\`.
+          EOF
+
+          gh label create "mirror-alert" --color "d93f0b" --description "Fail-closed mirror sync alert" 2>/dev/null || true
+
+          EXISTING_NUM="$(gh issue list --state open --label "mirror-alert" --json number,title --jq ".[] | select(.title == \"${TITLE}\") | .number" | head -n 1)"
+          if [[ -n "${EXISTING_NUM}" ]]; then
+            gh issue comment "${EXISTING_NUM}" --body-file /tmp/alert-body.md
+            echo "Updated existing alert issue #${EXISTING_NUM}"
+          else
+            NEW_URL="$(gh issue create --title "${TITLE}" --label "mirror-alert" --body-file /tmp/alert-body.md)"
+            echo "Created alert issue: ${NEW_URL}"
+          fi

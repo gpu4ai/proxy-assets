@@ -1,0 +1,13 @@
+# Exact 9 Loyalsoldier/clash-rules files matching upstream mack-a/v2ray-agent clashMetaConfig()
+# NEVER clone the full 162 MB upstream repository; download only these 9 individual files.
+# Format: <filename_in_bundle> <direct_upstream_url>
+# Packed flat into clash-loyalsoldier.tar.gz -> served at /assets/clash/rules/<filename>
+applications.txt https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/applications.txt
+direct.txt https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt
+gfw.txt https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt
+greatfire.txt https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/greatfire.txt
+private.txt https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/private.txt
+proxy.txt https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt
+reject.txt https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/reject.txt
+telegramcidr.txt https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/telegramcidr.txt
+tld-not-cn.txt https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/tld-not-cn.txt

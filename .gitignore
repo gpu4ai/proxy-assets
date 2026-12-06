@@ -1,0 +1,13 @@
+# Build artifacts & local staging (never commit release binaries into git)
+dist/
+build/
+tmp/
+.venv/
+__pycache__/
+*.pyc
+*.tar.gz
+*.zip
+*.srs
+*.dat
+*.metadb
+.DS_Store

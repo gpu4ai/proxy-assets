@@ -1,0 +1,215 @@
+name: Sync & Validate Rulesets (Rolling Channel)
+
+on:
+  schedule:
+    # Weekly on Monday at 04:23 UTC
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      tag_override:
+        description: 'Optional custom immutable release tag (default: ruleset-YYYYMMDD)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-rulesets
+  cancel-in-progress: false
+
+jobs:
+  sync-rulesets:
+    runs-on: ubuntu-latest
+    env:
+      SING_BOX_VERSION: '1.14.4'
+      SING_BOX_RELEASE_TAG: 'sing-box-v1.14.4'
+      SING_BOX_LINUX_AMD64_SHA256: '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968'
+      RETAIN_RELEASES: '10'
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Download and verify pinned sing-box validator
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/sing-box
+          ASSET="sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${SING_BOX_RELEASE_TAG}/${ASSET}"
+          curl -fsSL --retry 3 -o "/tmp/sing-box/${ASSET}" "${URL}"
+          echo "${SING_BOX_LINUX_AMD64_SHA256}  /tmp/sing-box/${ASSET}" | sha256sum -c -
+          tar -xzf "/tmp/sing-box/${ASSET}" -C /tmp/sing-box
+          "/tmp/sing-box/sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box" version
+
+      - name: Fetch previous manifest.json for regression floors (best effort)
+        run: |
+          set -euo pipefail
+          LATEST_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/ruleset-current/latest-ruleset.json"
+          if curl -fsSL --retry 2 -o /tmp/prev-latest.json "${LATEST_URL}"; then
+            MANIFEST_URL="$(python3 -c 'import json; d=json.load(open("/tmp/prev-latest.json")); print(d.get("artifacts",{}).get("manifest",{}).get("url",""))')"
+            if [[ -n "${MANIFEST_URL}" ]]; then
+              curl -fsSL --retry 2 -o /tmp/prev-manifest.json "${MANIFEST_URL}" || rm -f /tmp/prev-manifest.json
+            fi
+          fi
+          ls -la /tmp/prev-manifest.json 2>/dev/null || echo "No prior manifest found (bootstrap run)."
+
+      - name: Determine immutable release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_OVERRIDE: ${{ inputs.tag_override || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${TAG_OVERRIDE}" ]]; then
+            TAG="${TAG_OVERRIDE}"
+          else
+            TAG="ruleset-$(date -u +%Y%m%d)"
+          fi
+          if [[ ! "${TAG}" =~ ^ruleset-[0-9]{8}(-[a-zA-Z0-9._-]+)?$ ]]; then
+            echo "Invalid ruleset tag format: ${TAG}" >&2
+            exit 1
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Immutable release ${TAG} already exists! Pass tag_override (e.g. ${TAG}-r2) to publish a new revision." >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Using immutable release tag: ${TAG}"
+
+      - name: Download, validate, and build ruleset tarballs
+        run: |
+          set -euo pipefail
+          PREV_ARG=()
+          if [[ -f /tmp/prev-manifest.json ]]; then
+            PREV_ARG=(--prev-manifest /tmp/prev-manifest.json)
+          fi
+          python3 scripts/build-rulesets.py \
+            --manifests-dir manifests \
+            --output-dir dist \
+            --sing-box "/tmp/sing-box/sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box" \
+            --tag "${{ steps.tag.outputs.tag }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            "${PREV_ARG[@]}"
+
+          echo "=== Verifying generated SHA256SUMS ==="
+          (cd dist && sha256sum -c SHA256SUMS)
+          (cd dist/pointer && sha256sum -c SHA256SUMS)
+
+      - name: Step 1 - Publish immutable release (draft -> verify -> publish)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cat <<EOF > /tmp/release-notes.md
+          CI-validated immutable ruleset bundle (\`${TAG}\`).
+
+          - **sing-box \`.srs\` (18 files):** validated via \`sing-box ${SING_BOX_VERSION}\` (\`rule-set decompile\` + \`sing-box check\`)
+          - **Loyalsoldier Clash rules (9 files):** direct upstream fetch, YAML \`payload:\` & floor verified
+          - **MetaCubeX Clash geo (3 files):** \`geoip.dat\`, \`geosite.dat\`, \`geoip.metadb\` verified (non-HTML, size floor, MaxMind DB header)
+          - **Zero \`gh-proxy.com\` / Zero \`fastly.jsdelivr.net\`**
+
+          \`\`\`
+          $(cat dist/SHA256SUMS)
+          \`\`\`
+          EOF
+
+          gh release create "${TAG}" \
+            --draft \
+            --target "${GITHUB_SHA}" \
+            --title "${TAG}" \
+            --notes-file /tmp/release-notes.md \
+            dist/singbox-srs.tar.gz \
+            dist/clash-loyalsoldier.tar.gz \
+            dist/clash-geo.tar.gz \
+            dist/manifest.json \
+            dist/SHA256SUMS
+
+          # Verify all 5 assets are attached before flipping draft -> published
+          ASSET_COUNT="$(gh release view "${TAG}" --json assets --jq '.assets | length')"
+          if [[ "${ASSET_COUNT}" -ne 5 ]]; then
+            echo "Expected 5 assets in draft release ${TAG}, found ${ASSET_COUNT}" >&2
+            exit 1
+          fi
+          gh release edit "${TAG}" --draft=false
+
+      - name: Step 2 - Atomically update rolling pointer release (ruleset-current)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cat <<EOF > /tmp/pointer-notes.md
+          Rolling pointer to the latest CI-validated immutable ruleset release: **[\`${TAG}\`](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG})**.
+
+          VPS nodes poll \`latest-ruleset.json\` (using HTTP \`ETag\` / \`If-None-Match\`), verify exact SHA256s, and download immutable tarballs from \`${TAG}\`.
+
+          \`\`\`
+          $(cat dist/pointer/SHA256SUMS)
+          \`\`\`
+          EOF
+
+          if ! gh release view ruleset-current >/dev/null 2>&1; then
+            gh release create ruleset-current \
+              --target main \
+              --title "ruleset-current (Rolling Pointer)" \
+              --notes-file /tmp/pointer-notes.md \
+              dist/pointer/latest-ruleset.json \
+              dist/pointer/SHA256SUMS
+          else
+            gh release upload ruleset-current \
+              dist/pointer/latest-ruleset.json \
+              dist/pointer/SHA256SUMS \
+              --clobber
+            gh release edit ruleset-current \
+              --title "ruleset-current (Rolling Pointer)" \
+              --notes-file /tmp/pointer-notes.md
+          fi
+
+      - name: Prune immutable ruleset-* releases beyond newest 10
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          OLD_TAGS="$(gh release list --limit 100 --json tagName,createdAt,isDraft \
+            --jq "[.[] | select(.isDraft == false and (.tagName | test(\"^ruleset-[0-9]{8}\")) and .tagName != \"ruleset-current\")] | sort_by(.createdAt) | reverse | .[${RETAIN_RELEASES}:] | .[].tagName")"
+
+          if [[ -z "${OLD_TAGS}" ]]; then
+            echo "No old ruleset-* releases to prune (<= ${RETAIN_RELEASES} total)."
+            exit 0
+          fi
+          while IFS= read -r old_tag; do
+            [[ -z "${old_tag}" || "${old_tag}" == "${CURRENT_TAG}" || "${old_tag}" == "ruleset-current" ]] && continue
+            echo "Pruning old release & tag: ${old_tag}"
+            gh release delete "${old_tag}" --yes --cleanup-tag
+          done <<< "${OLD_TAGS}"
+
+      - name: Open or update [ALERT] Issue on validation/publish failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TITLE="[ALERT] rulesets sync failed"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          NOW_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          cat <<EOF > /tmp/ruleset-alert.md
+          ### Weekly Ruleset Sync Failed
+
+          - **Timestamp (UTC):** ${NOW_UTC}
+          - **Pointer Status:** \`ruleset-current\` was **NOT updated** (VPS fleet remains on last-known-good immutable rulesets).
+          - **Workflow Run:** ${RUN_URL}
+
+          Inspect the workflow logs for upstream download or \`sing-box\` / YAML / MMDB validation errors.
+          EOF
+
+          gh label create "ruleset-alert" --color "e99695" --description "Ruleset sync or validation failure" 2>/dev/null || true
+          EXISTING_NUM="$(gh issue list --state open --label "ruleset-alert" --json number,title --jq ".[] | select(.title == \"${TITLE}\") | .number" | head -n 1)"
+          if [[ -n "${EXISTING_NUM}" ]]; then
+            gh issue comment "${EXISTING_NUM}" --body-file /tmp/ruleset-alert.md
+          else
+            gh issue create --title "${TITLE}" --label "ruleset-alert" --body-file /tmp/ruleset-alert.md
+          fi
