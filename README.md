@@ -6,18 +6,55 @@ This repository exists to eliminate fragile third-party runtime dependencies (`g
 
 ## One-Line VPS Bootstrapper (`install.sh`)
 
-To onboard any VPS already running `mack-a/v2ray-agent` (`sing-box`) directly from the VPS:
+Onboards **both clean bare VPSes and VPSes already running `mack-a/v2ray-agent` (`sing-box`)** with a single command:
 
 ```bash
-# Default (Recommended — Interactive wizard: API auto-enroll, PAT, or Deploy Key):
+# Default (Recommended — Interactive wizard for bare VPS or existing sing-box VPS, zero secrets in shell history):
+curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo bash
+
+# Direct GitHub raw URL equivalent:
 curl -fsSL https://raw.githubusercontent.com/gpu4ai/proxy-assets/main/install.sh | sudo bash
 
-# Non-interactive automation option:
-curl -fsSL https://raw.githubusercontent.com/gpu4ai/proxy-assets/main/install.sh \
-  | sudo PROXY_OPS_TOKEN="<YOUR_READONLY_PAT>" bash
+# Non-interactive automation (for VPSes with sing-box + local subscription already initialized):
+curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo ENROLL_KEY="<YOUR_ENROLL_SECRET>" bash
+curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo PROXY_OPS_TOKEN="<YOUR_READONLY_PAT>" bash
+
+# Non-interactive with firewall-only hardening enabled:
+curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo ENROLL_KEY="<YOUR_ENROLL_SECRET>" bash -s -- --non-interactive --harden-firewall-only
 ```
 
-`install.sh` contains zero secrets and delegates all private customization and self-healing automation to `gpu4ai/proxy-ops`.
+### 6-Step Onboarding Flow (`[1/6]` .. `[6/6]`)
+
+1. **System Detection & `v2ray-agent (sing-box)` Prep (`[1/6]`)**:
+   - Installs minimal tooling (`git`, `curl`, `python3`, `ssh-keygen`, `unzip`, `tar`, `gzip`, `ca-certificates`) before any remote fetch.
+   - Deterministically detects 6 VPS states: `ALREADY_ONBOARDED`, `SINGBOX_READY`, `SINGBOX_NO_SUB`, `SINGBOX_PARTIAL`, `XRAY_PRIMARY` (refuses automatic overwrite), and `BARE`.
+   - On `SINGBOX_READY` / `ALREADY_ONBOARDED`: skips `vasma` immediately (zero regression for existing VPSes).
+   - On `BARE` / `SINGBOX_PARTIAL` / `SINGBOX_NO_SUB`: enforces controlling-TTY and SELinux `Enforcing` pre-gates, backs up any stale `/root/install.sh`, fetches `mack-a/v2ray-agent` with **6 fail-closed gates** and automatic SHA256-verified fallback to this repository's pinned `vasma-known-good-*` + `static-tools-*` releases (`--vasma-source auto|upstream|mirror`), and runs a guided 2-pass interactive `vasma` handoff (`HOME=/root`, `< /dev/tty`: Pass 1 install -> Pass 2 `7 -> 6` subscription initialization).
+2. **Read-Only Private Control-Plane Credentials (`[2/6]`)**: Reuses existing credentials or guides one-time read-only setup (API auto-enroll Deploy Key, read-only PAT, or manual Deploy Key).
+3. **Sync Control Plane (`[3/6]`)**: Clones or fast-forward pulls `gpu4ai/proxy-ops` into `/opt/proxy-ops` without writing secrets into `.git/config`.
+4. **Bootstrap & Full Healthcheck (`[4/6]`)**: Runs `bootstrap.sh` (self-hosted rule-sets/assets, rendered configs, systemd watchers/timers, and `healthcheck --full`).
+5. **Optional VPS Firewall & SSH Hardening (`[5/6]`, strictly after Step 4 succeeds)**:
+   - Interactive default is `[3]` skip (`sudo proxy-ops harden plan` anytime) to avoid accidental cloud-SG lockouts.
+   - Option `[1]` applies default-deny inbound `nftables` (auto-allowing discovered proxy/decoy ports) + **retains SSH port `22` and adds `2223`** (`--harden-ssh-port`) with `10/min` per-IP rate limiting and a 180s dead-man auto-rollback timer.
+   - Option `[2]` (or `--harden-firewall-only` in `--non-interactive` mode) enables firewall-only mode without modifying SSH configuration.
+6. **Subscription Output & Summary (`[6/6]`)**: Prints local subscription URLs and operational entrypoints (`sudo proxy-ops`, `sudo proxy-ops vasma`, `sudo proxy-ops harden plan`).
+
+### Selected CLI Flags
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--vasma-source <auto\|upstream\|mirror>` | `auto` | Fetch upstream `v2ray-agent` with 6-gate validation and automatic verified mirror fallback |
+| `--skip-vasma` | off | Skip interactive bare-VPS `vasma` setup wizard (fails closed if `sing-box` + subscriptions are missing) |
+| `--skip-harden` | off | Skip Step `[5/6]` firewall & SSH hardening prompt |
+| `--harden-firewall-only` | off | Enable firewall-only hardening (safe for `--non-interactive`; SSH changes remain strictly interactive) |
+| `--harden-ssh-port <port>` | `2223` | Additional SSH port passed to `harden apply` (keeps port `22` by default) |
+| `--non-interactive` | off | Disable interactive prompts (for automation/CI on `SINGBOX_READY` / `ALREADY_ONBOARDED` VPSes) |
+
+`install.sh` contains zero secrets and delegates all private customization, hardening, and self-healing automation to `gpu4ai/proxy-ops`. Offline verification tests can be run locally via:
+
+```bash
+bash tests/test-install.sh
+```
 
 ## Repository Layout
 
