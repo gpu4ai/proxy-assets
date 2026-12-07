@@ -2,14 +2,12 @@
 # One-line public VPS bootstrapper for gpu4ai/proxy-ops (zero secrets in this script).
 #
 # Run directly on any VPS already running mack-a/v2ray-agent (sing-box):
-#   # Option 1 (Recommended — Auto-registers a per-VPS read-only Deploy Key via API, zero GitHub UI clicks):
-#   curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo ENROLL_KEY="<YOUR_ENROLL_SECRET>" bash
-#
-#   # Option 2 (Reusable read-only GitHub PAT scoped to gpu4ai/proxy-ops):
-#   curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo PROXY_OPS_TOKEN="<YOUR_READONLY_PAT>" bash
-#
-#   # Option 3 (Interactive friendly wizard):
+#   # Default (Recommended — Interactive friendly wizard, zero secrets in shell history):
 #   curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo bash
+#
+#   # Non-interactive automation options:
+#   curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo ENROLL_KEY="<YOUR_ENROLL_SECRET>" bash
+#   curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo PROXY_OPS_TOKEN="<YOUR_READONLY_PAT>" bash
 #
 # Entire body is wrapped in main() and invoked on the last line so `curl ... | sudo bash`
 # parses the complete script before executing any subprocess (prevents ssh/apt from draining stdin).
@@ -41,6 +39,7 @@ Options:
   --upgrade-singbox       Upgrade sing-box to pinned version in versions.lock
   --skip-healthcheck      Skip final full healthcheck
   --no-show-subs          Do not print subscription URLs at the end
+  --non-interactive       Disable interactive prompts (for automation/CI)
   --enroll-url <url>      Auto-enroll Deploy Key API endpoint (default: https://sh.gpu4.ai/proxy-ops/enroll)
   --token-file <path>     Read-only PAT file for private proxy-ops repo
   --deploy-key <path>     Read-only SSH Deploy Key file for private proxy-ops repo
@@ -175,6 +174,8 @@ main() {
     local TOKEN_FILE_ARG=""
     local DEPLOY_KEY_ARG=""
     local NODE_ID_HINT=""
+    local NODE_LABEL_HINT=""
+    local NON_INTERACTIVE=false
     local SHOW_SUBS=true
     local -a BOOTSTRAP_ARGS=()
 
@@ -182,12 +183,16 @@ main() {
         case "$1" in
             --node-id)
                 NODE_ID_HINT="$2"; BOOTSTRAP_ARGS+=("$1" "$2"); shift 2 ;;
-            --node-label|--ipv6-mode)
+            --node-label)
+                NODE_LABEL_HINT="$2"; BOOTSTRAP_ARGS+=("$1" "$2"); shift 2 ;;
+            --ipv6-mode)
                 BOOTSTRAP_ARGS+=("$1" "$2"); shift 2 ;;
             --upgrade-singbox|--skip-healthcheck)
                 BOOTSTRAP_ARGS+=("$1"); shift ;;
             --no-show-subs)
                 SHOW_SUBS=false; shift ;;
+            --non-interactive)
+                NON_INTERACTIVE=true; shift ;;
             --enroll-url)
                 ENROLL_URL="$2"; shift 2 ;;
             --token-file)
@@ -228,6 +233,24 @@ main() {
     local AUTH_MODE=""
     local NODE_ID_AUTO
     NODE_ID_AUTO="$(detect_enroll_node_id "${NODE_ID_HINT}")"
+
+    # Interactive node naming on brand-new VPS (Enter immediately accepts defaults)
+    if [[ "${NON_INTERACTIVE}" != true && ! -f /etc/proxy-ops/node.env && -z "${NODE_ID_HINT}" && -z "${NODE_LABEL_HINT}" && -z "${ENROLL_KEY:-}" && -z "${PROXY_OPS_TOKEN:-}" && -r /dev/tty && -w /dev/tty ]]; then
+        printf '\n  %s首次接入该节点，可自定义名称（直接回车使用默认值）：%s\n' "${C_BOLD}" "${C_RESET}" > /dev/tty
+        local in_id="" in_label=""
+        printf '  节点标识 ID %s[回车默认: %s]%s: ' "${C_GRAY}" "${NODE_ID_AUTO}" "${C_RESET}" > /dev/tty
+        IFS= read -r in_id < /dev/tty || true
+        in_id="$(printf '%s' "${in_id}" | tr -d '[:space:]')"
+        if [[ -n "${in_id}" ]]; then
+            NODE_ID_AUTO="${in_id}"
+            BOOTSTRAP_ARGS+=(--node-id "${in_id}")
+        fi
+        printf '  节点显示名称 %s[如 🇯🇵 东京，回车默认: %s]%s: ' "${C_GRAY}" "${NODE_ID_AUTO}" "${C_RESET}" > /dev/tty
+        IFS= read -r in_label < /dev/tty || true
+        if [[ -n "${in_label}" ]]; then
+            BOOTSTRAP_ARGS+=(--node-label "${in_label}")
+        fi
+    fi
 
     if [[ -n "${TOKEN_FILE_ARG}" ]]; then
         [[ -s "${TOKEN_FILE_ARG}" ]] || die "Token 文件不存在或为空: ${TOKEN_FILE_ARG}"
@@ -285,7 +308,7 @@ main() {
 
     # Friendly interactive 3-option wizard when no creds exist yet
     if [[ -z "${AUTH_MODE}" ]]; then
-        if [[ -r /dev/tty && -w /dev/tty ]]; then
+        if [[ "${NON_INTERACTIVE}" != true && -r /dev/tty && -w /dev/tty ]]; then
             printf '\n  %s%s%s 是私有仓库，请选择一次性只读接入方式：\n\n' "${C_BOLD}" "${GH_REPO}" "${C_RESET}" > /dev/tty
             printf '    %s[1]%s ⚡ API 自动注册只读 Deploy Key %s(推荐 — 输入入网密钥即可，无需打开 GitHub 网页)%s\n' "${C_CYAN}${C_BOLD}" "${C_RESET}" "${C_GRAY}" "${C_RESET}" > /dev/tty
             printf '    %s[2]%s 🔑 粘贴只读 GitHub PAT         %s(可多机复用，HTTPS 拉取)%s\n' "${C_CYAN}${C_BOLD}" "${C_RESET}" "${C_GRAY}" "${C_RESET}" > /dev/tty

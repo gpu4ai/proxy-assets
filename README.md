@@ -9,12 +9,12 @@ This repository exists to eliminate fragile third-party runtime dependencies (`g
 To onboard any VPS already running `mack-a/v2ray-agent` (`sing-box`) directly from the VPS:
 
 ```bash
-# Zero-interaction with a reusable read-only Fine-Grained PAT scoped to gpu4ai/proxy-ops:
+# Default (Recommended — Interactive wizard: API auto-enroll, PAT, or Deploy Key):
+curl -fsSL https://raw.githubusercontent.com/gpu4ai/proxy-assets/main/install.sh | sudo bash
+
+# Non-interactive automation option:
 curl -fsSL https://raw.githubusercontent.com/gpu4ai/proxy-assets/main/install.sh \
   | sudo PROXY_OPS_TOKEN="<YOUR_READONLY_PAT>" bash
-
-# Or interactive guided mode (prompts once for PAT or auto-generates a per-VPS Deploy Key):
-curl -fsSL https://raw.githubusercontent.com/gpu4ai/proxy-assets/main/install.sh | sudo bash
 ```
 
 `install.sh` contains zero secrets and delegates all private customization and self-healing automation to `gpu4ai/proxy-ops`.
