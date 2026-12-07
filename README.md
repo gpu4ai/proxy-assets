@@ -56,6 +56,20 @@ curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo ENROLL_KEY="<YOUR_ENROLL_
 bash tests/test-install.sh
 ```
 
+## Restricted-Region (CN) VPS One-Line Proxy & GitHub Setup (`cnvps/install.sh`)
+
+For Linux VPSes in restricted network regions (Mainland China cloud VMs) that need reliable GitHub (SSH + HTTPS) and Docker Hub access via an existing `sing-box` subscription:
+
+```bash
+# Interactive wizard (recommended):
+curl -fsSL https://sh.gpu4.ai/cnvps/install | sudo bash
+
+# One-line unattended setup:
+curl -fsSL https://sh.gpu4.ai/cnvps/install | sudo SUB_URL="https://<your-singbox-sub-url>" bash
+```
+
+See [`cnvps/README.md`](cnvps/README.md) for full details and run `bash tests/test-cnvps.sh` to validate locally.
+
 ## Repository Layout
 
 | Branch / Tag / Release | Purpose | Update Cadence |

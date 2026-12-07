@@ -516,8 +516,8 @@ for p in sorted(root.rglob("*")):
                 continue
             if addr.is_loopback or addr.is_private or addr.is_reserved or addr.is_link_local:
                 continue
-            # Allow RFC 5737 documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24)
-            if any(addr in ipaddress.IPv4Network(net) for net in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")):
+            # Allow RFC 5737 documentation ranges & RFC 6598 CGNAT (100.64.0.0/10, used by cloud internal NO_PROXY)
+            if any(addr in ipaddress.IPv4Network(net) for net in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "100.64.0.0/10")):
                 continue
             findings.append(f"{rel}:{lineno}: [public_ipv4] unexpected public IP literal {raw_ip!r}")
 
