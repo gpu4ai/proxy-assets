@@ -4,6 +4,8 @@ Public, standalone mirror of **unmodified** upstream open-source proxy binaries,
 
 This repository exists to eliminate fragile third-party runtime dependencies (`gh-proxy.com`, `fastly.jsdelivr.net`, unpinned GitHub API calls, and upstream takedown/DMCA single points of failure). It contains **100% public open-source assets and CI automation only** — zero secrets, zero user credentials, zero server IPs/domains, and zero modified `v2ray-agent` scripts.
 
+Operator docs are in [`wiki/`](wiki/Home.md): home, mainland-China VPS, bare-metal onboarding, lockout-safe hardening, and troubleshooting. `scripts/publish-wiki.sh` is the only publisher, and it runs only after GitHub has created `gpu4ai/proxy-assets.wiki.git`. That remote is not initialized yet, so the pages stay in this directory.
+
 ## One-Line VPS Bootstrapper (`install.sh`)
 
 Onboards **both clean bare VPSes and VPSes already running `mack-a/v2ray-agent` (`sing-box`)** with a single command:
@@ -69,6 +71,17 @@ curl -fsSL https://sh.gpu4.ai/cnvps/install | sudo SUB_URL="https://<your-singbo
 ```
 
 See [`cnvps/README.md`](cnvps/README.md) for full details and run `bash tests/test-cnvps.sh` to validate locally.
+
+Bare-metal fallback, when the upstream `v2ray-agent` fetch fails the 6 gates, is the pinned release `vasma-known-good-20261221` (upstream `b66eb9b`, 2026-12-15). sing-box stays pinned at **1.14.4**.
+
+To point Docker, GitHub HTTPS, and GitHub SSH at an HTTP or SOCKS proxy without installing sing-box, without changing the machine route, and without exporting a global `HTTP_PROXY` unless you pass `--global-env`:
+
+```bash
+curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo bash -s -- --proxy-only \
+  --http-proxy http://127.0.0.1:1080 --socks-proxy socks5h://127.0.0.1:1080
+```
+
+The same flags work on `https://sh.gpu4.ai/cnvps/install`. Both commands run `cnvps/install.sh --proxy-only`. SSH changes are limited to `Host github.com` / `ssh.github.com`.
 
 ## Repository Layout
 

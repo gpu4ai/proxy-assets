@@ -210,6 +210,91 @@ assert "IdentityFile ~/.ssh/id_custom_github" in t
 assert "Host prod-box" in t
 PY
 
+echo "=== 6b. Proxy-only apply (no TUN, no global HTTP_PROXY, GitHub-scoped SSH) ==="
+grep -q -- '--proxy-only' <<< "${HELP_OUT}" && pass "--help documents --proxy-only" || fail "--help missing --proxy-only"
+grep -q -- '--socks-proxy' <<< "${HELP_OUT}" && pass "--help documents --socks-proxy" || fail "--help missing --socks-proxy"
+if "${SCRIPT}" --proxy-only >/dev/null 2>&1; then
+    fail "--proxy-only without a URL should fail"
+else
+    pass "--proxy-only without a URL is rejected"
+fi
+if "${SCRIPT}" --http-proxy 'http://127.0.0.1:8888' >/dev/null 2>&1; then
+    fail "external proxy flags without --proxy-only should fail"
+else
+    pass "external proxy flags require --proxy-only"
+fi
+if "${SCRIPT}" --proxy-only --socks-proxy 'http://127.0.0.1:1080' >/dev/null 2>&1; then
+    fail "http URL was accepted as --socks-proxy"
+else
+    pass "--socks-proxy rejects an http URL"
+fi
+
+docker_only="$(render_docker_proxy_conf "http://127.0.0.1:8888" "http://127.0.0.1:8888" "")"
+grep -q 'Environment="HTTP_PROXY=http://127.0.0.1:8888"' <<< "${docker_only}" && pass "docker conf sets HTTP_PROXY" || fail "docker HTTP_PROXY missing"
+grep -q 'Environment="HTTPS_PROXY=http://127.0.0.1:8888"' <<< "${docker_only}" && pass "docker conf sets HTTPS_PROXY" || fail "docker HTTPS_PROXY missing"
+grep -q '.tencentyun.com' <<< "${docker_only}" && pass "docker NO_PROXY keeps CN cloud direct" || fail "docker NO_PROXY dropped CN cloud domains"
+if grep -q 'ALL_PROXY' <<< "${docker_only}"; then
+    fail "HTTP-only docker conf must not set ALL_PROXY"
+else
+    pass "HTTP-only docker conf does not set ALL_PROXY"
+fi
+socks_only="$(render_docker_proxy_conf "" "" "socks5h://127.0.0.1:1080")"
+grep -q 'ALL_PROXY=socks5h://127.0.0.1:1080' <<< "${socks_only}" && pass "socks-only docker conf sets ALL_PROXY" || fail "socks ALL_PROXY missing"
+if grep -q 'HTTP_PROXY=' <<< "${socks_only}"; then
+    fail "socks-only docker conf must not pretend SOCKS is dockerd HTTP_PROXY"
+else
+    pass "socks-only docker conf leaves dockerd HTTP_PROXY unset"
+fi
+
+APPLY_ROOT="${TMP_DIR}/apply-root"
+mkdir -p "${TMP_DIR}/fakebin"
+cat > "${TMP_DIR}/fakebin/nc" << 'EOF'
+#!/bin/sh
+if [ "$1" = "-h" ]; then
+    printf '%s\n' "usage: nc -X proxy_protocol -x proxy_address[:port]"
+    exit 0
+fi
+exit 0
+EOF
+chmod +x "${TMP_DIR}/fakebin/nc"
+if ! PATH="${TMP_DIR}/fakebin:${PATH}" PROXY_APPLY_ROOT="${APPLY_ROOT}" "${SCRIPT}" --proxy-only \
+    --http-proxy "http://127.0.0.1:8888" \
+    --socks-proxy "socks5://10.0.0.8:1080" \
+    --no-restart-docker >/dev/null; then
+    fail "proxy-only apply exited non-zero"
+fi
+python3 - "${APPLY_ROOT}" << 'PY' && pass "proxy-only writes Docker, GitHub-only SSH, and a non-global profile" || fail "proxy-only apply layout"
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+docker = (root / "etc/systemd/system/docker.service.d/proxy.conf").read_text()
+assert 'HTTP_PROXY=http://127.0.0.1:8888' in docker
+assert 'HTTPS_PROXY=http://127.0.0.1:8888' in docker
+assert 'ALL_PROXY=socks5h://10.0.0.8:1080' in docker
+assert '.aliyuncs.com' in docker
+git = (root / "etc/gitconfig").read_text()
+assert "https://github.com" in git
+assert "socks5h://10.0.0.8:1080" in git
+assert "gist.github.com" in git
+ssh = (root / "root/.ssh/config").read_text()
+assert "Host github.com ssh.github.com" in ssh
+assert "Host *" not in ssh
+assert "10.0.0.8:1080" in ssh
+profile = (root / "etc/profile.d/cnvps-proxy.sh").read_text()
+assert "proxy_on >/dev/null" not in profile
+assert "CNVPS_PROXY_URL=\"http://127.0.0.1:8888\"" in profile
+assert not (root / "etc/systemd/system/sing-box.service").exists()
+PY
+
+GLOBAL_ROOT="${TMP_DIR}/global-root"
+if PROXY_APPLY_ROOT="${GLOBAL_ROOT}" "${SCRIPT}" --proxy-only --global-env \
+    --http-proxy "http://127.0.0.1:8888" --no-ssh --no-git --no-docker >/dev/null \
+    && grep -q 'proxy_on >/dev/null' "${GLOBAL_ROOT}/etc/profile.d/cnvps-proxy.sh"; then
+    pass "--global-env is opt-in"
+else
+    fail "--global-env did not enable proxy_on"
+fi
+
 echo "=== 6. Public repo hygiene check ==="
 if grep -rnE 'profit2\.me|v\.gpu4\.art|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|BEGIN OPENSSH PRIVATE KEY' "${REPO_DIR}/cnvps/"; then
     fail "private secret/domain leaked into public cnvps files!"

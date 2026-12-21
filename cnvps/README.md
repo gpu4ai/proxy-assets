@@ -41,6 +41,8 @@ curl -fsSL https://sh.gpu4.ai/cnvps/install | sudo SUB_URL="https://<你的节�
 | `--port <port>` | `1080` | 本地回环混合代理端口（HTTP + SOCKS5） |
 | `--api-port <port>` | `19091` | 本地回环 Clash API 端口 |
 | `--no-ssh` / `--no-git` / `--no-docker` | 自动开启 | 跳过对应组件的代理配置 |
+| `--http-proxy` / `--https-proxy` / `--socks-proxy` | 无 | 把已有 HTTP/HTTPS/SOCKS 代理写到 Docker、GitHub HTTPS，以及（仅 SOCKS）GitHub SSH |
+| `--proxy-only` | 关闭 | 只应用上述代理。不安装 sing-box，不改默认路由，不改 sshd |
 | `--no-restart-docker` | 重启（仅配置变更时） | 写入 Docker 代理配置但不重启容器引擎 |
 | `--global-env` | 关闭 | 额外在 `/etc/profile.d/cnvps-proxy.sh` 中默认开启全局代理环境变量 |
 | `--non-interactive` | 关闭 | 无交互模式（需传入 `SUB_URL` 或已有 `/etc/sing-box/sub.env`） |

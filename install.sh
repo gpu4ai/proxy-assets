@@ -18,9 +18,9 @@ set -euo pipefail
 # Pinned public mirror release constants (matches gpu4ai/proxy-ops versions.lock)
 ASSETS_REPO_DEFAULT="gpu4ai/proxy-assets"
 VASMA_UPSTREAM_URL_DEFAULT="https://raw.githubusercontent.com/mack-a/v2ray-agent/master/install.sh"
-VASMA_FALLBACK_TAG_DEFAULT="vasma-known-good-20261206"
+VASMA_FALLBACK_TAG_DEFAULT="vasma-known-good-20261221"
 VASMA_FALLBACK_BUNDLE_NAME="vasma-bundle.tar.gz"
-VASMA_FALLBACK_BUNDLE_SHA256_DEFAULT="d300d640330eaa732821f5f23e15e22e6f1dcd94066f2a0ca4edcf6c098e6440"
+VASMA_FALLBACK_BUNDLE_SHA256_DEFAULT="0f4f16a6e2ecbbd5ec8ed807fcd84b00919ce6672f0513262c2c3e664a0237b3"
 STATIC_TOOLS_FALLBACK_TAG_DEFAULT="static-tools-v20261206"
 DECOY_ZIP_NAME="decoy-site-html9.zip"
 DECOY_FALLBACK_SHA256_DEFAULT="eb7eb42a7c07c3bfd71c97d6b309fadf22924195e2b84b2ce420766a5c7162ff"
@@ -65,6 +65,18 @@ Options:
   --skip-harden                   Skip Step 5 VPS firewall & SSH hardening prompt
   --harden-firewall-only          Enable firewall-only hardening in non-interactive mode (SSH changes remain strictly interactive)
   --harden-ssh-port <port>        Additional SSH port for hardening (1024-65535, default: 2223; keeps port 22 by default)
+  --http-proxy <url>              HTTP(S) proxy for Docker/Git (delegates to cnvps --proxy-only)
+  --https-proxy <url>             HTTPS proxy URL (defaults to --http-proxy inside cnvps)
+  --socks-proxy <url>             SOCKS proxy for GitHub SSH/HTTPS and Docker ALL_PROXY
+  --proxy-only                    Apply proxy settings and exit (no sing-box, no route, no sshd changes)
+  --with-docker                   Configure the Docker daemon proxy
+  --no-docker                     Do not configure Docker
+  --with-git                      Configure GitHub HTTPS proxy (default when a proxy URL is set)
+  --no-git                        Do not configure Git
+  --with-ssh                      Configure GitHub SSH ProxyCommand only (default when a SOCKS URL is set)
+  --no-ssh                        Do not touch ~/.ssh/config
+  --global-env                    Also export HTTP_PROXY from /etc/profile.d (off unless requested)
+  --no-restart-docker             Write Docker proxy.conf without restarting docker.service
   -h, --help                      Show this help
 
 Environment variables:
@@ -915,6 +927,65 @@ CURLCFG
     return 1
 }
 
+# Forward Docker/Git/GitHub-SSH proxy setup to cnvps/install.sh so there is one implementation.
+# Does not export HTTP_PROXY into this process and does not change the default route or sshd.
+build_cnvps_proxy_args() {
+    local http_url="$1"
+    local https_url="$2"
+    local socks_url="$3"
+    local with_ssh="$4"
+    local with_git="$5"
+    local with_docker="$6"
+    local restart_docker="$7"
+    local global_env="$8"
+    local -a args=(--proxy-only)
+    [[ -n "${http_url}" ]] && args+=(--http-proxy "${http_url}")
+    [[ -n "${https_url}" ]] && args+=(--https-proxy "${https_url}")
+    [[ -n "${socks_url}" ]] && args+=(--socks-proxy "${socks_url}")
+    [[ "${with_ssh}" == false ]] && args+=(--no-ssh)
+    [[ "${with_git}" == false ]] && args+=(--no-git)
+    [[ "${with_docker}" == false ]] && args+=(--no-docker)
+    [[ "${with_docker}" == true ]] && args+=(--with-docker)
+    [[ "${restart_docker}" == false ]] && args+=(--no-restart-docker)
+    [[ "${global_env}" == true ]] && args+=(--global-env)
+    printf '%s\n' "${args[@]}"
+}
+
+run_cnvps_proxy_apply() {
+    local http_url="$1"
+    local https_url="$2"
+    local socks_url="$3"
+    local with_ssh="$4"
+    local with_git="$5"
+    local with_docker="$6"
+    local restart_docker="$7"
+    local global_env="$8"
+    local -a args=()
+    local line helper="" downloaded=""
+    while IFS= read -r line; do
+        args+=("${line}")
+    done < <(build_cnvps_proxy_args "${http_url}" "${https_url}" "${socks_url}" "${with_ssh}" "${with_git}" "${with_docker}" "${restart_docker}" "${global_env}")
+
+    local self_dir
+    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -f "${self_dir}/cnvps/install.sh" ]]; then
+        helper="${self_dir}/cnvps/install.sh"
+    else
+        downloaded="$(mktemp)"
+        if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 45 \
+            -o "${downloaded}" "https://sh.gpu4.ai/cnvps/install" < /dev/null; then
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 45 \
+                -o "${downloaded}" "https://raw.githubusercontent.com/gpu4ai/proxy-assets/main/cnvps/install.sh" < /dev/null \
+                || { rm -f "${downloaded}"; die "无法获取 cnvps/install.sh 以应用代理配置"; }
+        fi
+        helper="${downloaded}"
+    fi
+    bash "${helper}" "${args[@]}"
+    local rc=$?
+    [[ -n "${downloaded}" ]] && rm -f "${downloaded}"
+    return "${rc}"
+}
+
 main() {
     local GH_REPO="${PROXY_OPS_GH_REPO:-gpu4ai/proxy-ops}"
     local ENROLL_URL="${PROXY_OPS_ENROLL_URL:-https://sh.gpu4.ai/proxy-ops/enroll}"
@@ -930,6 +1001,15 @@ main() {
     local HARDEN_FIREWALL_ONLY=false
     local HARDEN_SSH_PORT="2223"
     local VASMA_USED_FALLBACK=false
+    local HTTP_PROXY_ARG=""
+    local HTTPS_PROXY_ARG=""
+    local SOCKS_PROXY_ARG=""
+    local PROXY_ONLY=false
+    local WITH_SSH=true
+    local WITH_GIT=true
+    local WITH_DOCKER="auto"
+    local RESTART_DOCKER=true
+    local GLOBAL_ENV=false
     local -a BOOTSTRAP_ARGS=()
 
     while [[ $# -gt 0 ]]; do
@@ -973,6 +1053,33 @@ main() {
             --harden-ssh-port)
                 [[ $# -ge 2 ]] || die "选项 $1 缺少参数值"
                 HARDEN_SSH_PORT="$2"; shift 2 ;;
+            --http-proxy)
+                [[ $# -ge 2 ]] || die "选项 $1 缺少参数值"
+                HTTP_PROXY_ARG="$2"; shift 2 ;;
+            --https-proxy)
+                [[ $# -ge 2 ]] || die "选项 $1 缺少参数值"
+                HTTPS_PROXY_ARG="$2"; shift 2 ;;
+            --socks-proxy)
+                [[ $# -ge 2 ]] || die "选项 $1 缺少参数值"
+                SOCKS_PROXY_ARG="$2"; shift 2 ;;
+            --proxy-only)
+                PROXY_ONLY=true; shift ;;
+            --with-docker)
+                WITH_DOCKER=true; shift ;;
+            --no-docker)
+                WITH_DOCKER=false; shift ;;
+            --with-git)
+                WITH_GIT=true; shift ;;
+            --no-git)
+                WITH_GIT=false; shift ;;
+            --with-ssh)
+                WITH_SSH=true; shift ;;
+            --no-ssh)
+                WITH_SSH=false; shift ;;
+            --global-env)
+                GLOBAL_ENV=true; shift ;;
+            --no-restart-docker)
+                RESTART_DOCKER=false; shift ;;
             -h|--help)
                 usage; exit 0 ;;
             *)
@@ -989,10 +1096,33 @@ main() {
         die "无效的 --harden-ssh-port 端口号: ${HARDEN_SSH_PORT}（需为 1024-65535 整数）"
     fi
 
+    local want_proxy=false
+    if [[ -n "${HTTP_PROXY_ARG}" || -n "${HTTPS_PROXY_ARG}" || -n "${SOCKS_PROXY_ARG}" ]]; then
+        want_proxy=true
+    fi
+    if [[ "${PROXY_ONLY}" == true && "${want_proxy}" != true ]]; then
+        die "--proxy-only 需要 --http-proxy、--https-proxy 或 --socks-proxy 之一"
+    fi
+
+    if [[ "${PROXY_ONLY}" == true ]]; then
+        info "仅应用 Docker / Git / GitHub SSH 代理（cnvps --proxy-only；不接管路由，不改 sshd，默认不导出全局 HTTP_PROXY）"
+        run_cnvps_proxy_apply \
+            "${HTTP_PROXY_ARG}" "${HTTPS_PROXY_ARG}" "${SOCKS_PROXY_ARG}" \
+            "${WITH_SSH}" "${WITH_GIT}" "${WITH_DOCKER}" "${RESTART_DOCKER}" "${GLOBAL_ENV}"
+        exit 0
+    fi
+
     banner
 
     if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
         die "请使用 root / sudo 运行，例如: curl -fsSL https://sh.gpu4.ai/proxy-ops/install | sudo bash"
+    fi
+
+    if [[ "${want_proxy}" == true ]]; then
+        info "在节点接入前应用 Docker / Git 代理（不接管整机路由，不改 sshd）"
+        run_cnvps_proxy_apply \
+            "${HTTP_PROXY_ARG}" "${HTTPS_PROXY_ARG}" "${SOCKS_PROXY_ARG}" \
+            "${WITH_SSH}" "${WITH_GIT}" "${WITH_DOCKER}" "${RESTART_DOCKER}" "${GLOBAL_ENV}"
     fi
 
     # 1. Preflight + 6-state detector + optional bare-VPS vasma 2-pass onboarding

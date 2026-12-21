@@ -135,7 +135,9 @@ for flag in \
     --node-id --node-label --ipv6-mode --upgrade-singbox --skip-healthcheck \
     --no-show-subs --non-interactive --enroll-url --token-file --deploy-key \
     --repo --vasma-source --skip-vasma --skip-harden --harden-firewall-only \
-    --harden-ssh-port --help; do
+    --harden-ssh-port --http-proxy --https-proxy --socks-proxy --proxy-only \
+    --with-docker --no-docker --with-git --no-git --with-ssh --no-ssh \
+    --global-env --no-restart-docker --help; do
     if ! grep -q -- "${flag}" <<< "${help_out}"; then
         fail "--help missing documented flag: ${flag}"
         all_flags_present=false
@@ -169,7 +171,39 @@ printf '\n[3/7] Source-Only Hook & Pinned Mirror Constants\n'
 PROXY_OPS_INSTALL_SOURCE_ONLY=1 source "${INSTALL_SH}"
 pass "PROXY_OPS_INSTALL_SOURCE_ONLY=1 sourced install.sh without running main()"
 
-assert_eq "${VASMA_FALLBACK_TAG_DEFAULT}" "vasma-known-good-20261206" "pinned vasma release tag"
+assert_eq "${VASMA_FALLBACK_TAG_DEFAULT}" "vasma-known-good-20261221" "pinned vasma release tag"
+assert_eq "${VASMA_FALLBACK_BUNDLE_SHA256_DEFAULT}" "0f4f16a6e2ecbbd5ec8ed807fcd84b00919ce6672f0513262c2c3e664a0237b3" "pinned vasma bundle sha256"
+grep -q 'harden_choice="${harden_choice:-3}"' "${INSTALL_SH}" && pass "interactive firewall prompt still defaults to skip" || fail "interactive firewall default is no longer skip"
+proxy_args="$(build_cnvps_proxy_args "http://127.0.0.1:8888" "" "socks5://127.0.0.1:1080" true true auto true false)"
+grep -qx -- '--proxy-only' <<< "${proxy_args}" && pass "proxy args start with --proxy-only" || fail "proxy args missing --proxy-only"
+grep -qx -- '--http-proxy' <<< "${proxy_args}" && pass "proxy args include --http-proxy" || fail "proxy args missing --http-proxy"
+grep -qx -- '--socks-proxy' <<< "${proxy_args}" && pass "proxy args include --socks-proxy" || fail "proxy args missing --socks-proxy"
+if grep -qx -- '--global-env' <<< "${proxy_args}"; then
+    fail "default proxy args must not force --global-env"
+else
+    pass "default proxy args do not export a global HTTP_PROXY"
+fi
+if grep -q 'ip route replace' "${INSTALL_SH}" || grep -q 'auto_route' "${INSTALL_SH}"; then
+    fail "install.sh must not take over the machine route"
+else
+    pass "install.sh does not install a TUN default route"
+fi
+PROXY_APPLY_ENTRY="${TMP_DIR}/entry-proxy"
+if PROXY_APPLY_ROOT="${PROXY_APPLY_ENTRY}" bash "${INSTALL_SH}" --proxy-only \
+    --http-proxy "http://127.0.0.1:8888" --no-ssh --no-git --no-docker >/dev/null; then
+    if [[ -f "${PROXY_APPLY_ENTRY}/etc/profile.d/cnvps-proxy.sh" ]]; then
+        pass "install.sh --proxy-only delegates to cnvps"
+        if grep -q 'proxy_on >/dev/null' "${PROXY_APPLY_ENTRY}/etc/profile.d/cnvps-proxy.sh"; then
+            fail "install.sh --proxy-only forced a global HTTP_PROXY"
+        else
+            pass "install.sh --proxy-only leaves global HTTP_PROXY unset"
+        fi
+    else
+        fail "install.sh --proxy-only did not apply"
+    fi
+else
+    fail "install.sh --proxy-only exited non-zero"
+fi
 assert_eq "${STATIC_TOOLS_FALLBACK_TAG_DEFAULT}" "static-tools-v20261206" "pinned static-tools release tag"
 if [[ "${VASMA_FALLBACK_BUNDLE_SHA256_DEFAULT}" =~ ^[0-9a-f]{64}$ && "${DECOY_FALLBACK_SHA256_DEFAULT}" =~ ^[0-9a-f]{64}$ ]]; then
     pass "pinned SHA256 checksums are valid 64-char lowercase hex"
