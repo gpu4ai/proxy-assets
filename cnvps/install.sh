@@ -24,6 +24,8 @@ GH_BIN_BASE_URL="https://github.com/gpu4ai/proxy-assets/releases/download/sing-b
 
 SSH_BLOCK_BEGIN="# BEGIN CNVPS-PROXY-MANAGED"
 SSH_BLOCK_END="# END CNVPS-PROXY-MANAGED"
+# Direct stays on CN cloud, RFC1918, and link-local. Docker and shell helpers share this list.
+CNVPS_NO_PROXY_VALUE="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16,.tencentyun.com,.myqcloud.com,.aliyuncs.com,.myhuaweicloud.com,.volces.com,.internal,.local"
 
 # TTY-aware color setup (clean plain text in non-TTY / NO_COLOR)
 if [[ ( -t 1 || -w /dev/tty ) && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
@@ -61,6 +63,10 @@ Options:
   --with-docker            Configure Docker daemon proxy (default: auto if docker installed)
   --no-docker              Do not touch Docker proxy config
   --no-restart-docker      Write Docker proxy.conf without restarting docker.service
+  --http-proxy <url>       Apply an HTTP proxy (http:// or https://host:port) to Docker/Git
+  --https-proxy <url>      HTTPS proxy URL (defaults to --http-proxy when omitted)
+  --socks-proxy <url>      SOCKS proxy (socks://, socks5://, or socks5h://host:port)
+  --proxy-only             Apply proxy settings only. Do not install sing-box or change routes
   --global-env             Also auto-export HTTP_PROXY/HTTPS_PROXY in /etc/profile.d/cnvps-proxy.sh
   --force-upgrade-singbox  Re-install pinned sing-box binary even if already >= 1.14.4
   --skip-test              Skip post-install GitHub / Docker / egress connectivity tests
@@ -888,6 +894,308 @@ PY
     chmod 0600 "${ssh_cfg}"
 }
 
+validate_outbound_proxy_url() {
+    local u="${1:-}"
+    [[ "${u}" =~ ^(https?|socks5h?|socks)://([^[:space:]/?#]+@)?(\[[0-9A-Fa-f:.]+\]|[^[:space:]/?#@:]+):([0-9]{1,5})$ ]] || return 1
+    is_valid_port "${BASH_REMATCH[4]}"
+}
+
+proxy_url_scheme() {
+    local u="$1"
+    printf '%s' "${u%%://*}"
+}
+
+proxy_url_host() {
+    local rest="${1#*://}"
+    rest="${rest#*@}"
+    if [[ "${rest}" == \[*\]* ]]; then
+        local host="${rest%%]*}"
+        printf '%s' "${host#[}"
+        return 0
+    fi
+    printf '%s' "${rest%%:*}"
+}
+
+proxy_url_port() {
+    local rest="${1#*://}"
+    printf '%s' "${rest##*:}"
+}
+
+normalize_socks_url() {
+    # Remote DNS (socks5h) matches the existing GitHub HTTPS proxy. Do not rewrite http(s).
+    local u="$1"
+    local scheme rest
+    scheme="$(proxy_url_scheme "${u}")"
+    rest="${u#*://}"
+    case "${scheme}" in
+        socks|socks5|socks5h) printf 'socks5h://%s' "${rest}" ;;
+        *) printf '%s' "${u}" ;;
+    esac
+}
+
+redact_proxy_url() {
+    local u="$1"
+    if [[ "${u}" =~ ^([a-zA-Z0-9+]+)://[^@/]+@(.+)$ ]]; then
+        printf '%s://<redacted>@%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    else
+        printf '%s' "${u}"
+    fi
+}
+
+# PROXY_APPLY_ROOT is a test prefix. Empty means the live root filesystem.
+apply_root() {
+    printf '%s' "${PROXY_APPLY_ROOT:-}"
+}
+
+apply_git_proxy_url() {
+    local proxy_url="$1"
+    if ! command -v git >/dev/null 2>&1; then
+        info "未安装 git，跳过 Git HTTPS 代理配置"
+        return 0
+    fi
+    local gitfile=""
+    local root
+    root="$(apply_root)"
+    if [[ -n "${root}" ]]; then
+        mkdir -p "${root}/etc"
+        gitfile="${root}/etc/gitconfig"
+        git config --file "${gitfile}" http.https://github.com.proxy "${proxy_url}" < /dev/null
+        git config --file "${gitfile}" http.https://gist.github.com.proxy "${proxy_url}" < /dev/null
+    else
+        git config --system http.https://github.com.proxy "${proxy_url}" < /dev/null
+        git config --system http.https://gist.github.com.proxy "${proxy_url}" < /dev/null
+        if [[ -f /root/.gitconfig ]]; then
+            local cur_root_proxy=""
+            cur_root_proxy="$(git config --file /root/.gitconfig --get http.https://github.com.proxy 2>/dev/null || true)"
+            if [[ -n "${cur_root_proxy}" && "${cur_root_proxy}" != "${proxy_url}" ]]; then
+                git config --file /root/.gitconfig http.https://github.com.proxy "${proxy_url}" < /dev/null
+            fi
+        fi
+    fi
+    ok "已配置 Git 仅针对 github.com / gist.github.com 走 $(redact_proxy_url "${proxy_url}")（其他仓库不受影响）"
+}
+
+render_docker_proxy_conf() {
+    local http_url="${1:-}"
+    local https_url="${2:-}"
+    local socks_url="${3:-}"
+    printf '%s\n' "# Managed by https://sh.gpu4.ai/cnvps/install"
+    printf '%s\n' "[Service]"
+    if [[ -n "${http_url}" ]]; then
+        printf 'Environment="HTTP_PROXY=%s"\n' "${http_url}"
+    fi
+    if [[ -n "${https_url}" ]]; then
+        printf 'Environment="HTTPS_PROXY=%s"\n' "${https_url}"
+    fi
+    if [[ -n "${socks_url}" ]]; then
+        printf 'Environment="ALL_PROXY=%s"\n' "${socks_url}"
+    fi
+    printf 'Environment="NO_PROXY=%s"\n' "${CNVPS_NO_PROXY_VALUE}"
+}
+
+configure_docker_proxy_urls() {
+    local http_url="${1:-}"
+    local https_url="${2:-}"
+    local socks_url="${3:-}"
+    local restart_docker="${4:-true}"
+    if [[ -z "${http_url}" && -z "${https_url}" && -z "${socks_url}" ]]; then
+        info "未提供 Docker 可用的代理 URL，跳过 Docker 代理配置"
+        return 0
+    fi
+    if [[ -z "${http_url}" && -z "${https_url}" && -n "${socks_url}" ]]; then
+        warn "仅有 SOCKS 代理时不写入 dockerd HTTP_PROXY（dockerd 拉取需要 HTTP 代理）；已写入 ALL_PROXY 供 BuildKit 使用"
+    fi
+
+    local root proxy_dir proxy_conf tmp_conf
+    root="$(apply_root)"
+    proxy_dir="${root}/etc/systemd/system/docker.service.d"
+    proxy_conf="${proxy_dir}/proxy.conf"
+    tmp_conf="$(mktemp)"
+    render_docker_proxy_conf "${http_url}" "${https_url}" "${socks_url}" > "${tmp_conf}"
+
+    mkdir -p "${proxy_dir}"
+    local changed=false
+    if [[ ! -f "${proxy_conf}" ]] || ! cmp -s "${tmp_conf}" "${proxy_conf}"; then
+        install -m 0644 "${tmp_conf}" "${proxy_conf}"
+        changed=true
+    fi
+    rm -f "${tmp_conf}"
+
+    if [[ -n "${root}" ]]; then
+        ok "已写入 Docker 代理配置 (${proxy_conf})"
+        return 0
+    fi
+    if [[ "${changed}" == true ]]; then
+        systemctl daemon-reload < /dev/null
+        if [[ "${restart_docker}" == true ]] && systemctl is-active --quiet docker.service 2>/dev/null; then
+            info "重启 docker.service 使代理配置生效..."
+            systemctl restart docker.service < /dev/null
+            ok "Docker 代理配置已生效 (${proxy_conf})"
+        else
+            ok "已写入 Docker 代理配置 (${proxy_conf}；请按需执行 systemctl restart docker)"
+        fi
+    else
+        ok "Docker 代理配置已是最新 (${proxy_conf})"
+    fi
+}
+
+configure_ssh_from_socks_url() {
+    local socks_url="$1"
+    local host port proxy_cmd root cfg
+    host="$(proxy_url_host "${socks_url}")"
+    port="$(proxy_url_port "${socks_url}")"
+    if ! proxy_cmd="$(detect_ssh_proxy_cmd "${host}" "${port}")"; then
+        warn "未检测到支持 SOCKS5 的 nc/ncat/socat，跳过 GitHub SSH 代理配置"
+        return 0
+    fi
+    root="$(apply_root)"
+    if [[ -n "${root}" ]]; then
+        cfg="${root}/root/.ssh/config"
+    else
+        cfg="/root/.ssh/config"
+    fi
+    update_ssh_config_file "${cfg}" "${proxy_cmd}" "root"
+    ok "已配置 GitHub SSH 代理，仅作用于 github.com / ssh.github.com (${proxy_cmd})"
+    if [[ -z "${root}" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+        local sudo_home=""
+        sudo_home="$(getent passwd "${SUDO_USER}" 2>/dev/null | cut -d: -f6 || true)"
+        if [[ -n "${sudo_home}" && -d "${sudo_home}" ]]; then
+            update_ssh_config_file "${sudo_home}/.ssh/config" "${proxy_cmd}" "${SUDO_USER}"
+            ok "已同步配置 ${sudo_home}/.ssh/config (${SUDO_USER})"
+        fi
+    fi
+}
+
+write_shell_profile_for_urls() {
+    local http_url="${1:-}"
+    local socks_url="${2:-}"
+    local global_env="${3:-false}"
+    local root profile_file
+    root="$(apply_root)"
+    profile_file="${root}/etc/profile.d/cnvps-proxy.sh"
+    mkdir -p "$(dirname "${profile_file}")"
+
+    cat > "${profile_file}.tmp" << EOF
+# Managed by https://sh.gpu4.ai/cnvps/install
+# Convenience proxy toggle helpers (does NOT pollute default env unless --global-env was enabled).
+CNVPS_PROXY_URL="${http_url}"
+CNVPS_SOCKS_URL="${socks_url}"
+CNVPS_NO_PROXY="${CNVPS_NO_PROXY_VALUE}"
+
+proxy_on() {
+    if [ -n "\${CNVPS_PROXY_URL}" ]; then
+        export http_proxy="\${CNVPS_PROXY_URL}"
+        export https_proxy="\${CNVPS_PROXY_URL}"
+        export HTTP_PROXY="\${CNVPS_PROXY_URL}"
+        export HTTPS_PROXY="\${CNVPS_PROXY_URL}"
+    fi
+    if [ -n "\${CNVPS_SOCKS_URL}" ]; then
+        export all_proxy="\${CNVPS_SOCKS_URL}"
+        export ALL_PROXY="\${CNVPS_SOCKS_URL}"
+    fi
+    export no_proxy="\${CNVPS_NO_PROXY}"
+    export NO_PROXY="\${CNVPS_NO_PROXY}"
+    echo "[cnvps-proxy] Shell proxy ON"
+}
+
+proxy_off() {
+    unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY
+    echo "[cnvps-proxy] Shell proxy OFF"
+}
+
+proxy_status() {
+    if [ -n "\${HTTPS_PROXY:-}\${ALL_PROXY:-}" ]; then
+        echo "[cnvps-proxy] Shell proxy ON (\${HTTPS_PROXY:-}\${ALL_PROXY:-})"
+    else
+        echo "[cnvps-proxy] Shell proxy OFF (GitHub / Docker use their own proxy files)"
+    fi
+}
+EOF
+    if [[ "${global_env}" == true ]]; then
+        printf '\nproxy_on >/dev/null 2>&1\n' >> "${profile_file}.tmp"
+    fi
+    chmod 0644 "${profile_file}.tmp"
+    mv -f "${profile_file}.tmp" "${profile_file}"
+    if [[ "${global_env}" == true ]]; then
+        ok "已安装 Shell 全局代理环境与切换命令 (${profile_file})"
+    else
+        ok "已安装 Shell 快捷代理命令 proxy_on / proxy_off / proxy_status (${profile_file}，默认不污染全局 env)"
+    fi
+}
+
+apply_declared_proxies() {
+    # http https socks with_ssh with_git with_docker restart_docker global_env
+    local http_url="${1:-}"
+    local https_url="${2:-}"
+    local socks_url="${3:-}"
+    local with_ssh="${4:-true}"
+    local with_git="${5:-true}"
+    local with_docker="${6:-auto}"
+    local restart_docker="${7:-true}"
+    local global_env="${8:-false}"
+
+    if [[ -n "${socks_url}" ]]; then
+        socks_url="$(normalize_socks_url "${socks_url}")"
+    fi
+    if [[ -z "${https_url}" && -n "${http_url}" ]]; then
+        https_url="${http_url}"
+    fi
+
+    if [[ "${with_ssh}" == true ]]; then
+        if [[ -n "${socks_url}" ]]; then
+            configure_ssh_from_socks_url "${socks_url}"
+        else
+            info "未提供 SOCKS 代理，跳过 GitHub SSH ProxyCommand（不改 SSH 全局配置，避免打断现有会话）"
+        fi
+    else
+        info "已跳过 GitHub SSH 配置 (--no-ssh)"
+    fi
+
+    if [[ "${with_git}" == true ]]; then
+        local git_url=""
+        if [[ -n "${socks_url}" ]]; then
+            git_url="${socks_url}"
+        elif [[ -n "${https_url}" ]]; then
+            git_url="${https_url}"
+        elif [[ -n "${http_url}" ]]; then
+            git_url="${http_url}"
+        fi
+        if [[ -n "${git_url}" ]]; then
+            apply_git_proxy_url "${git_url}"
+        else
+            info "未提供 Git 代理 URL，跳过 Git HTTPS 配置"
+        fi
+    else
+        info "已跳过 Git HTTPS 配置 (--no-git)"
+    fi
+
+    if [[ "${with_docker}" == "auto" ]]; then
+        if [[ -n "$(apply_root)" ]]; then
+            with_docker="true"
+        elif command -v docker >/dev/null 2>&1 || systemctl list-unit-files docker.service >/dev/null 2>&1; then
+            with_docker="true"
+        else
+            with_docker="false"
+        fi
+    fi
+    if [[ "${with_docker}" == true ]]; then
+        local docker_http="${http_url}"
+        local docker_https="${https_url}"
+        # dockerd HTTP_PROXY must be an HTTP proxy. An https:// URL stays on HTTPS_PROXY.
+        if [[ "${docker_http}" == https://* ]]; then
+            if [[ -z "${docker_https}" ]]; then
+                docker_https="${docker_http}"
+            fi
+            docker_http=""
+        fi
+        configure_docker_proxy_urls "${docker_http}" "${docker_https}" "${socks_url}" "${restart_docker}"
+    else
+        info "未检测到 Docker 或指定了 --no-docker，跳过 Docker 代理配置"
+    fi
+
+    write_shell_profile_for_urls "${http_url}" "${socks_url}" "${global_env}"
+}
+
 configure_ssh_github() {
     local listen="$1"
     local port="$2"
@@ -1203,6 +1511,10 @@ main() {
     local WITH_DOCKER="auto"
     local RESTART_DOCKER="true"
     local GLOBAL_ENV="false"
+    local HTTP_PROXY_ARG=""
+    local HTTPS_PROXY_ARG=""
+    local SOCKS_PROXY_ARG=""
+    local PROXY_ONLY="false"
     local FORCE_UPGRADE_SB="false"
     local SKIP_TEST="false"
     local NON_INTERACTIVE="false"
@@ -1220,6 +1532,10 @@ main() {
             --with-docker)           WITH_DOCKER="true"; shift ;;
             --no-docker)             WITH_DOCKER="false"; shift ;;
             --no-restart-docker)     RESTART_DOCKER="false"; shift ;;
+            --http-proxy)            [[ $# -ge 2 ]] || die "--http-proxy 需要参数"; HTTP_PROXY_ARG="$2"; shift 2 ;;
+            --https-proxy)           [[ $# -ge 2 ]] || die "--https-proxy 需要参数"; HTTPS_PROXY_ARG="$2"; shift 2 ;;
+            --socks-proxy)           [[ $# -ge 2 ]] || die "--socks-proxy 需要参数"; SOCKS_PROXY_ARG="$2"; shift 2 ;;
+            --proxy-only)            PROXY_ONLY="true"; shift ;;
             --global-env)            GLOBAL_ENV="true"; shift ;;
             --force-upgrade-singbox) FORCE_UPGRADE_SB="true"; shift ;;
             --skip-test)             SKIP_TEST="true"; shift ;;
@@ -1230,12 +1546,58 @@ main() {
         esac
     done
 
-    if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    if [[ -n "${HTTP_PROXY_ARG}" ]] && ! validate_outbound_proxy_url "${HTTP_PROXY_ARG}"; then
+        die "无效的 --http-proxy（需要 http:// 或 https://host:port）"
+    fi
+    if [[ -n "${HTTP_PROXY_ARG}" ]]; then
+        case "$(proxy_url_scheme "${HTTP_PROXY_ARG}")" in
+            http|https) ;;
+            *) die "--http-proxy 只接受 http:// 或 https://" ;;
+        esac
+    fi
+    if [[ -n "${HTTPS_PROXY_ARG}" ]] && ! validate_outbound_proxy_url "${HTTPS_PROXY_ARG}"; then
+        die "无效的 --https-proxy（需要 http:// 或 https://host:port）"
+    fi
+    if [[ -n "${HTTPS_PROXY_ARG}" ]]; then
+        case "$(proxy_url_scheme "${HTTPS_PROXY_ARG}")" in
+            http|https) ;;
+            *) die "--https-proxy 只接受 http:// 或 https://" ;;
+        esac
+    fi
+    if [[ -n "${SOCKS_PROXY_ARG}" ]] && ! validate_outbound_proxy_url "${SOCKS_PROXY_ARG}"; then
+        die "无效的 --socks-proxy（需要 socks://、socks5:// 或 socks5h://host:port）"
+    fi
+    if [[ -n "${SOCKS_PROXY_ARG}" ]]; then
+        case "$(proxy_url_scheme "${SOCKS_PROXY_ARG}")" in
+            socks|socks5|socks5h) ;;
+            *) die "--socks-proxy 只接受 socks://、socks5:// 或 socks5h://" ;;
+        esac
+    fi
+    if [[ "${PROXY_ONLY}" == true && -z "${HTTP_PROXY_ARG}" && -z "${HTTPS_PROXY_ARG}" && -z "${SOCKS_PROXY_ARG}" ]]; then
+        die "--proxy-only 需要 --http-proxy、--https-proxy 或 --socks-proxy 之一"
+    fi
+    if [[ "${PROXY_ONLY}" != true && ( -n "${HTTP_PROXY_ARG}" || -n "${HTTPS_PROXY_ARG}" || -n "${SOCKS_PROXY_ARG}" ) ]]; then
+        die "安装 sing-box 时不要混用外部代理参数。只配置 Docker/Git/SSH 代理请改用 --proxy-only"
+    fi
+
+    if [[ "${EUID:-$(id -u)}" -ne 0 && -z "${PROXY_APPLY_ROOT:-}" ]]; then
         die "请使用 root / sudo 运行，例如: curl -fsSL https://sh.gpu4.ai/cnvps/install | sudo bash"
     fi
 
     if [[ "${DO_UNINSTALL}" == true ]]; then
         run_uninstall
+        exit 0
+    fi
+
+    if [[ "${PROXY_ONLY}" == true ]]; then
+        banner
+        info "仅应用 HTTP/HTTPS/SOCKS 与 Docker/Git 代理，不安装 sing-box，不修改默认路由，不改 sshd"
+        apply_declared_proxies \
+            "${HTTP_PROXY_ARG}" "${HTTPS_PROXY_ARG}" "${SOCKS_PROXY_ARG}" \
+            "${WITH_SSH}" "${WITH_GIT}" "${WITH_DOCKER}" "${RESTART_DOCKER}" "${GLOBAL_ENV}"
+        if [[ "${GLOBAL_ENV}" != true ]]; then
+            info "未设置全局 HTTP_PROXY。需要时再执行 source /etc/profile.d/cnvps-proxy.sh && proxy_on"
+        fi
         exit 0
     fi
 
